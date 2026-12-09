@@ -4978,11 +4978,29 @@ app.put("/api/admin/orders/:id", protect, isAdmin, async (req, res) => {
     if (req.body.puttyInfo !== undefined) updateFields.puttyInfo = cleanText(req.body.puttyInfo, 300);
 
     if (status === "delivered") {
-      const days = Number(validityDays) > 0 ? Number(validityDays) : 30;
-      const deliveredAt = existingOrder.deliveredAt || new Date();
-      updateFields.deliveredAt = deliveredAt;
-      updateFields.validityDays = days;
-      updateFields.expiresAt = new Date(deliveredAt.getTime() + days * 24 * 60 * 60 * 1000);
+      // Order pehle se delivered/active tha aur expiry set thi?
+      const wasAlreadyDelivered =
+        ["delivered", "active"].includes(existingOrder.status) && !!existingOrder.expiresAt;
+
+      const requestedDays = Number(validityDays);
+      const hasValidDays = requestedDays > 0;
+
+      if (!wasAlreadyDelivered) {
+        // Pehli baar deliver ho raha hai (pending/cancelled se) -> pehle jaisa hi
+        const days = hasValidDays ? requestedDays : (Number(existingOrder.validityDays) || 30);
+        const deliveredAt = existingOrder.deliveredAt || new Date();
+        updateFields.deliveredAt = deliveredAt;
+        updateFields.validityDays = days;
+        updateFields.expiresAt = new Date(deliveredAt.getTime() + days * 24 * 60 * 60 * 1000);
+      } else if (hasValidDays && requestedDays !== Number(existingOrder.validityDays)) {
+        // Admin ne jaanbujh kar validity badli -> CURRENT expiry me se difference adjust karo
+        const diffDays = requestedDays - (Number(existingOrder.validityDays) || 30);
+        updateFields.validityDays = requestedDays;
+        updateFields.expiresAt = new Date(
+          new Date(existingOrder.expiresAt).getTime() + diffDays * 24 * 60 * 60 * 1000
+        );
+      }
+      // Warna (sirf IP/password/OS edit) -> expiresAt ko haath nahi lagana
     }
 
     const order = await Order.findByIdAndUpdate(
