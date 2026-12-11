@@ -3265,6 +3265,63 @@ app.put("/api/admin/renewals/:id/complete", protect, isAdmin, async (req, res) =
     res.status(500).json({ message: "Server error", error: err.message });
   }
 });
+// ADMIN: renewal cancel / delete (optional wallet refund)
+// Body: { refund: true|false }
+app.put("/api/admin/renewals/:id/cancel", protect, isAdmin, async (req, res) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id))
+      return res.status(400).json({ message: "Invalid renewal." });
+
+    // atomic: sirf pending wala hi cancel hoga, double cancel/refund nahi hoga
+    const renewal = await Renewal.findOneAndUpdate(
+      { _id: req.params.id, status: "pending" },
+      { $set: { status: "cancelled", completedAt: new Date() } },
+      { new: true }
+    );
+    if (!renewal) {
+      return res.status(404).json({ message: "Renewal nahi mila ya pehle hi process ho chuka hai." });
+    }
+
+    const refund = req.body.refund === true;
+    const amt = Number(renewal.price) || 0;
+
+    if (refund && amt > 0) {
+      await Wallet.findOneAndUpdate(
+        { user: renewal.user },
+        { $inc: { balance: amt } },
+        { upsert: true }
+      );
+      await WalletTransaction.create({
+        user: renewal.user,
+        type: "refund",
+        amount: amt,
+        description: `Renewal cancel refund: ${renewal.nameOrIp || ""} (${renewal.deliveryIp || ""})`,
+        orderId: renewal.order,
+        adminId: req.userId,
+        status: "completed",
+      });
+    }
+
+    // coupon use wapas
+    if (renewal.couponCode) {
+      await Coupon.updateOne({ code: renewal.couponCode }, { $inc: { usedCount: -1 } }).catch(() => {});
+    }
+
+    try {
+      const u = await User.findById(renewal.user).select("name email");
+      sendTelegramMessage(
+        `❌ <b>Renewal Cancel Hua</b>\n\n👤 ${escapeHtml(u?.name)} (${escapeHtml(u?.email)})\n🌐 ${escapeHtml(renewal.deliveryIp || "-")}\n💰 ₹${amt} — ${refund ? "wallet me refund kiya" : "refund NAHI kiya"}`
+      );
+    } catch (e) {}
+
+    res.json({
+      message: refund ? "Renewal cancel ho gaya, paisa wallet me refund hua." : "Renewal cancel ho gaya (refund nahi).",
+      renewal,
+    });
+  } catch (err) {
+    res.status(500).json({ message: "Server error", error: err.message });
+  }
+});
 // ==================== END RENEWAL ROUTES ====================
 // ==================== ADMIN: MANUAL ORDER CREATE ====================
 app.post("/api/admin/orders/manual-create", protect, isAdmin, async (req, res) => {
@@ -5970,22 +6027,46 @@ app.post("/api/admin/stock-items/bulk", protect, isAdmin, async (req, res) => {
           vmFields[vmProvider === "hh" ? "vmId" : "pvVmId"] = n;
         }
         const vmInPool = await StockItem.exists({ ...vmFields, status: "available" });
-        const vmInOrders = await Order.exists({
+        const vmOrderDoc = await Order.findOne({
           ...vmFields,
           status: { $in: ["delivered", "active"] },
           expiresAt: { $gt: new Date() },
-        });
-        if (vmInPool || vmInOrders) { skipped.push({ line: ip, reason: "ye VM ID pehle se pool/active order me hai" }); continue; }
+        }).select("_id nameOrIp deliveryIp user").populate("user", "name email");
+        if (vmInPool || vmOrderDoc) {
+          skipped.push({
+            line: ip,
+            reason: "ye VM ID pehle se pool/active order me hai",
+            conflictOrder: vmOrderDoc ? {
+              id: String(vmOrderDoc._id),
+              plan: vmOrderDoc.nameOrIp || "",
+              ip: vmOrderDoc.deliveryIp || "",
+              user: vmOrderDoc.user ? `${vmOrderDoc.user.name} (${vmOrderDoc.user.email})` : "Deleted user",
+            } : null,
+          });
+          continue;
+        }
       }
 
       // ---- duplicate IP check ----
       const inPool = await StockItem.exists({ ip, status: "available" });
-      const inOrders = await Order.exists({
+      const ipOrderDoc = await Order.findOne({
         deliveryIp: ip,
         status: { $in: ["delivered", "active"] },
         expiresAt: { $gt: new Date() },
-      });
-      if (inPool || inOrders) { skipped.push({ line: ip, reason: "ye IP pehle se pool/active order me hai" }); continue; }
+      }).select("_id nameOrIp deliveryIp user").populate("user", "name email");
+      if (inPool || ipOrderDoc) {
+        skipped.push({
+          line: ip,
+          reason: "ye IP pehle se pool/active order me hai",
+          conflictOrder: ipOrderDoc ? {
+            id: String(ipOrderDoc._id),
+            plan: ipOrderDoc.nameOrIp || "",
+            ip: ipOrderDoc.deliveryIp || "",
+            user: ipOrderDoc.user ? `${ipOrderDoc.user.name} (${ipOrderDoc.user.email})` : "Deleted user",
+          } : null,
+        });
+        continue;
+      }
 
       await StockItem.create({
         vpsId, category: cat, ram, ip,
