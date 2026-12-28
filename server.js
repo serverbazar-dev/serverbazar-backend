@@ -659,6 +659,7 @@ function serializeOrderForUser(order) {
   delete o.panelPasswordEnc;
   delete o.shareTokenHash;
   delete o.pwSetValueEnc;
+  delete o.sbLastError;
   return o;
 }
 
@@ -931,6 +932,10 @@ pwSetValueEnc: { type: String, default: "" },
 pwSetAfter: { type: Date },
 pwSetTries: { type: Number, default: 0 },
 pwSetProvider: { type: String, enum: ["hh", "pv", ""], default: "" },
+sbOrderId: { type: Number, default: null },
+sbStatus: { type: String, default: "" },
+sbLastError: { type: String, default: "" },
+sbNextTry: { type: Date, default: null },
   },
   { timestamps: true }
 );
@@ -1135,6 +1140,10 @@ const vpsPlanSchema = new mongoose.Schema(
     category: { type: String, enum: ["vps", "linux"], default: "vps" }, // "vps" ya "linux"
     sortOrder: { type: Number, default: 0 },
     isTrial: { type: Boolean, default: false },
+    sbPlanId: { type: Number, default: null },
+sbOs: { type: [String], default: [] },
+sbDisabled: { type: Boolean, default: false },
+sbFixedPrice: { type: Number, default: 0 },
   },
   { timestamps: true }
 );
@@ -5902,6 +5911,7 @@ async function autoDeliverOrder(order) {
   try {
     if (!order || order.status !== "pending" || order.deliveryIp) return order;
     if (!order.vpsId || String(order.vpsId).startsWith("manual_")) return order;
+    if (String(order.vpsId).startsWith("sb_")) return sb.deliver(order);
 
     let item = await StockItem.findOne({ orderId: order._id });
     if (!item) {
@@ -6498,6 +6508,11 @@ app.delete("/api/admin/stock-schedules/:id", protect, isAdmin, stockScheduleLimi
   }
 });
 // ==================== END SCHEDULED STOCK ACTIVATION ====================
+
+const sb = require("./sbapi")({
+  app, mongoose, protect, isAdmin, guardVm, Order, VpsPlan, User, Renewal,
+  sendTelegramMessage, escapeHtml,
+});
 
 // ==================== BASE ROUTE ====================
 
