@@ -302,7 +302,7 @@ module.exports = function initSb(deps) {
       const plans = list.map((p) => {
         const m = mine.find((x) => x.sbPlanId === p.plan_id);
         return {
-          vpsId: `sb_${p.plan_id}`, name: `${p.name} (${p.series})`, cost: p.price, stock: p.stock,
+          vpsId: `sb_${p.plan_id}`, name: m?.nameOrIp || `${p.name} (${p.series})`, cost: p.price, stock: p.stock,
           price: m?.ramOptions?.[0]?.price ?? null, disabled: !!m?.sbDisabled, added: !!m,
         };
       });
@@ -317,11 +317,32 @@ module.exports = function initSb(deps) {
     catch (e) { res.json({ success: false, message: e.message }); }
   });
 
+  // Saare API plans ek saath band / chalu (manual plans nahi chhedta)
+  app.put("/api/admin/sb/plans-all", protect, isAdmin, async (req, res) => {
+    try {
+      const disabled = req.body.disabled === true;
+      await VpsPlan.updateMany(
+        { sbPlanId: { $ne: null } },
+        { $set: disabled ? { sbDisabled: true, available: false, stockQty: 0 } : { sbDisabled: false } }
+      );
+      if (!disabled) await syncStock();
+      res.json({ success: true });
+    } catch (e) {
+      res.json({ success: false, message: e.message });
+    }
+  });
+
   // Body: { disabled: true/false, price: 799 }  (price 0 = wapas margin wala)
   app.put("/api/admin/sb/plans/:vpsId", protect, isAdmin, async (req, res) => {
     try {
       const set = {};
       if (typeof req.body.disabled === "boolean") set.sbDisabled = req.body.disabled;
+      if (typeof req.body.name === "string") {
+        const name = req.body.name.replace(/[<>"'`]/g, "").trim().slice(0, 100);
+        if (!name) return res.json({ success: false, message: "Naam khali nahi ho sakta." });
+        set.nameOrIp = name;
+        set.label = name;
+      }
       if (req.body.price !== undefined) set.sbFixedPrice = Math.ceil(Number(req.body.price)) || 0;
       const r = await VpsPlan.findOneAndUpdate({ vpsId: String(req.params.vpsId) }, { $set: set });
       if (!r) return res.status(404).json({ success: false, message: "Plan nahi mila." });
