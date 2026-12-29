@@ -66,7 +66,9 @@ module.exports = function initSb(deps) {
     // IP series na mile to plan akela rahega
     const key = /\d{1,3}\.\d{1,3}/.test(name) ? `${category}|${name.toLowerCase()}` : `${category}|id${p.plan_id}`;
     const vpsId = "sb_g" + crypto.createHash("sha1").update(key).digest("hex").slice(0, 12);
-    return { key, vpsId, category, name: name || p.name };
+    // Slot IP wale plan Linux page par dikhao (vpsId wahi rehta hai, settings nahi udti)
+    const shown = /slot/i.test(p.name || "") ? "linux" : category;
+    return { key, vpsId, category: shown, name: name || p.name };
   }
 
   let syncing = false;
