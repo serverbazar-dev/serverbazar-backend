@@ -165,11 +165,22 @@ module.exports = function initSb(deps) {
           (plan?.sbPlanId ? { planId: plan.sbPlanId, os: plan.sbOs } : null);
         if (!item) throw new Error("Is RAM ka company plan nahi mila.");
         const osList = item.os || [];
-        const win = process.env.SB_WINDOWS_OS;
-        const os = win && osList.includes(win) ? win : osList[0];
-        if (!os) throw new Error("Is plan ka OS nahi mila.");
-        // same ref = dobara bhejne par dobara paisa nahi katega
-        d = await api("/orders", "POST", { ref: `SBZ-${id}`, plan_id: item.planId, os });
+        // pehle 2022, phir 2019; 2025 sabse aakhir me (kuch provider par nahi hota)
+        const win = process.env.SB_WINDOWS_OS || "Windows Server 2022";
+        const score = (x) => (x === win ? 0 : /2022/.test(x) ? 1 : /2019/.test(x) ? 2 : /2025/.test(x) ? 4 : 3);
+        const tries = [...osList].sort((a, b) => score(a) - score(b));
+        // list me sirf 2025 ho to bhi 2022 try karo
+        if (tries.some((x) => /windows/i.test(x)) && !tries.some((x) => /2022/.test(x))) tries.unshift("Windows Server 2022");
+        if (!tries.length) throw new Error("Is plan ka OS nahi mila.");
+        for (let n = 0; !d; n++) {
+          try {
+            // same ref = dobara bhejne par dobara paisa nahi katega
+            d = await api("/orders", "POST", { ref: `SBZ-${id}`, plan_id: item.planId, os: tries[n] });
+          } catch (e) {
+            // sirf "OS nahi mila" par agla OS try karo, baaki error par ruk jao
+            if (!/OS .*nahi mila/i.test(e.message) || n >= tries.length - 1) throw e;
+          }
+        }
       }
 
       await Order.updateOne({ _id: id }, { $set: {
