@@ -1,5 +1,6 @@
 // sbapi.js : Reseller API (auto buy, stock sync, actions, details, renew)
 const fetch = require("node-fetch");
+const crypto = require("crypto");
 
 module.exports = function initSb(deps) {
   const {
@@ -53,7 +54,21 @@ module.exports = function initSb(deps) {
   }
   const dueDate = (d) => (d.due_date ? new Date(`${d.due_date}T23:59:59+05:30`) : null);
 
-  // ---------- STOCK SYNC ----------
+  // ---------- STOCK SYNC (ek IP series = ek plan, andar saare RAM) ----------
+  const API_GROUPS = { sbGroup: { $nin: ["", null] } };
+
+  function groupInfo(p) {
+    const name = String(p.name || "")
+      .replace(/\d+(\.\d+)?\s*GB/i, "")
+      .replace(String(p.location || "\u0000"), "")
+      .replace(/\s+/g, " ").trim();
+    const category = p.type === "linux" ? "linux" : "vps";
+    // IP series na mile to plan akela rahega
+    const key = /\d{1,3}\.\d{1,3}/.test(name) ? `${category}|${name.toLowerCase()}` : `${category}|id${p.plan_id}`;
+    const vpsId = "sb_g" + crypto.createHash("sha1").update(key).digest("hex").slice(0, 12);
+    return { key, vpsId, category, name: name || p.name };
+  }
+
   let syncing = false;
   async function syncStock() {
     if (syncing) return { skipped: true };
@@ -62,41 +77,56 @@ module.exports = function initSb(deps) {
     try {
       const list = await api("/plans");
       if (!Array.isArray(list) || !list.length) throw new Error("Plan list khaali aayi.");
-      const seen = [];
+      const groups = new Map();
       for (const p of list) {
-        const vpsId = `sb_${p.plan_id}`;
-        seen.push(vpsId);
-        const old = await VpsPlan.findOne({ vpsId });
-        const price = old?.sbFixedPrice > 0 ? old.sbFixedPrice : Math.ceil(p.price * (1 + MARGIN / 100));
-        const sellerPrice = Number.isFinite(SELLER_MARGIN)
-          ? Math.ceil(p.price * (1 + SELLER_MARGIN / 100))
-          : old?.ramOptions?.[0]?.sellerPrice ?? null;
-        const stock = old?.sbDisabled ? 0 : Math.max(0, Number(p.stock) || 0);
+        const g = groupInfo(p);
+        if (!groups.has(g.vpsId)) groups.set(g.vpsId, { ...g, plans: [] });
+        groups.get(g.vpsId).plans.push(p);
+      }
+      for (const g of groups.values()) {
+        const old = await VpsPlan.findOne({ vpsId: g.vpsId }).lean();
+        const hidden = old ? !!old.sbDisabled : true; // naya plan hidden aayega
+        const used = new Set();
+        const items = [], ramOptions = [];
+        let total = 0;
+        g.plans.sort((a, b) => a.ram - b.ram || a.plan_id - b.plan_id);
+        for (const p of g.plans) {
+          let ram = `${p.ram} GB`;
+          if (used.has(ram)) ram = `${p.ram} GB (${p.plan_id})`;
+          used.add(ram);
+          const prev = old?.sbItems?.find((i) => i.planId === p.plan_id);
+          const fixed = prev?.fixed || 0;
+          const price = fixed > 0 ? fixed : Math.ceil(p.price * (1 + MARGIN / 100));
+          const sellerPrice = Number.isFinite(SELLER_MARGIN)
+            ? Math.ceil(p.price * (1 + SELLER_MARGIN / 100)) : null;
+          const stock = hidden ? 0 : Math.max(0, Number(p.stock) || 0);
+          total += stock;
+          items.push({ ram, planId: p.plan_id, os: p.os || [], fixed });
+          ramOptions.push({ ram, price, sellerPrice, available: stock > 0, stockQty: stock });
+        }
         const fields = {
-          sbPlanId: p.plan_id,
-          sbOs: p.os || [],
-          category: p.type === "linux" ? "linux" : "vps",
-          available: stock > 0,
-          stockQty: stock,
-          ramOptions: [{ ram: `${p.ram} GB`, price, sellerPrice, available: stock > 0 }],
+          sbGroup: g.key, sbItems: items, sbDisabled: hidden, category: g.category,
+          available: total > 0, stockQty: total, ramOptions,
         };
         if (old) await VpsPlan.updateOne({ _id: old._id }, { $set: fields });
         else {
           await VpsPlan.create({
-            ...fields, vpsId,
-            nameOrIp: `${p.name} (${p.series})`,
-            label: `${p.name} · ${p.cpu} CPU · ${p.disk} GB · ${p.location}`,
-            company: "Auto Delivery",
-            sortOrder: 1000, // manual plans upar hi rahein
+            ...fields, vpsId: g.vpsId, nameOrIp: g.name, label: g.name,
+            company: "Auto Delivery", sortOrder: 1000,
           });
         }
       }
-      // jo plan list se hat gaya, use band karo
+      // jo series list se hat gayi, use band karo
       await VpsPlan.updateMany(
-        { sbPlanId: { $ne: null }, vpsId: { $nin: seen } },
+        { ...API_GROUPS, vpsId: { $nin: [...groups.keys()] } },
         { $set: { available: false, stockQty: 0 } }
       );
-      return { count: seen.length };
+      // purane "har RAM alag" wale plans hide karo
+      await VpsPlan.updateMany(
+        { sbPlanId: { $ne: null } },
+        { $set: { sbDisabled: true, available: false, stockQty: 0 } }
+      );
+      return { count: groups.size };
     } finally {
       syncing = false;
     }
@@ -117,13 +147,16 @@ module.exports = function initSb(deps) {
       if (o.sbOrderId) {
         d = await api(`/orders/${o.sbOrderId}`);
       } else {
-        const plan = await VpsPlan.findOne({ vpsId: o.vpsId });
-        const osList = plan?.sbOs || [];
+        const plan = await VpsPlan.findOne({ vpsId: o.vpsId }).lean();
+        const item = plan?.sbItems?.find((i) => i.ram === o.ram) ||
+          (plan?.sbPlanId ? { planId: plan.sbPlanId, os: plan.sbOs } : null);
+        if (!item) throw new Error("Is RAM ka company plan nahi mila.");
+        const osList = item.os || [];
         const win = process.env.SB_WINDOWS_OS;
         const os = win && osList.includes(win) ? win : osList[0];
         if (!os) throw new Error("Is plan ka OS nahi mila.");
         // same ref = dobara bhejne par dobara paisa nahi katega
-        d = await api("/orders", "POST", { ref: `SBZ-${id}`, plan_id: Number(o.vpsId.slice(3)), os });
+        d = await api("/orders", "POST", { ref: `SBZ-${id}`, plan_id: item.planId, os });
       }
 
       await Order.updateOne({ _id: id }, { $set: {
@@ -246,8 +279,9 @@ module.exports = function initSb(deps) {
     try {
       const o = await owned(req);
       if (!o) return res.status(404).json({ success: false, message: "Order nahi mila." });
-      const plan = await VpsPlan.findOne({ vpsId: o.vpsId });
-      res.json({ success: true, os: plan?.sbOs || [] });
+      const plan = await VpsPlan.findOne({ vpsId: o.vpsId }).lean();
+      const item = plan?.sbItems?.find((i) => i.ram === o.ram);
+      res.json({ success: true, os: item?.os || plan?.sbOs || [] });
     } catch (e) {
       res.status(500).json({ success: false, message: "Server error" });
     }
@@ -295,17 +329,24 @@ module.exports = function initSb(deps) {
     catch (e) { res.json({ success: false, message: e.message }); }
   });
 
+  // har RAM ki ek row, ek series ki rows saath-saath
   app.get("/api/admin/sb/plans", protect, isAdmin, async (req, res) => {
     try {
-      const [list, me] = [await api("/plans"), await api("/me")];
-      const mine = await VpsPlan.find({ sbPlanId: { $ne: null } }).lean();
-      const plans = list.map((p) => {
-        const m = mine.find((x) => x.sbPlanId === p.plan_id);
-        return {
-          vpsId: `sb_${p.plan_id}`, name: m?.nameOrIp || `${p.name} (${p.series})`, cost: p.price, stock: p.stock,
-          price: m?.ramOptions?.[0]?.price ?? null, disabled: !!m?.sbDisabled, added: !!m,
-        };
-      });
+      const list = await api("/plans");
+      const me = await api("/me");
+      const mine = await VpsPlan.find(API_GROUPS).sort({ nameOrIp: 1 }).lean();
+      const plans = [];
+      for (const m of mine) {
+        for (const i of m.sbItems || []) {
+          const p = list.find((x) => x.plan_id === i.planId);
+          if (!p) continue;
+          plans.push({
+            vpsId: `${m.vpsId}|${i.ram}`, ram: i.ram, name: m.nameOrIp,
+            cost: p.price, stock: p.stock, disabled: !!m.sbDisabled, added: true,
+            price: m.ramOptions.find((r) => r.ram === i.ram)?.price ?? 0,
+          });
+        }
+      }
       res.json({ success: true, balance: me.balance, autoBuy: AUTO_BUY, plans });
     } catch (e) {
       res.json({ success: false, message: e.message });
@@ -322,7 +363,7 @@ module.exports = function initSb(deps) {
     try {
       const disabled = req.body.disabled === true;
       await VpsPlan.updateMany(
-        { sbPlanId: { $ne: null } },
+        API_GROUPS,
         { $set: disabled ? { sbDisabled: true, available: false, stockQty: 0 } : { sbDisabled: false } }
       );
       if (!disabled) await syncStock();
@@ -332,20 +373,31 @@ module.exports = function initSb(deps) {
     }
   });
 
-  // Body: { disabled: true/false, price: 799 }  (price 0 = wapas margin wala)
-  app.put("/api/admin/sb/plans/:vpsId", protect, isAdmin, async (req, res) => {
+  // :key = "vpsId|16 GB". Chalu/Band aur naam poore plan par, price sirf us RAM par
+  app.put("/api/admin/sb/plans/:key", protect, isAdmin, async (req, res) => {
     try {
+      const [vpsId, ram] = String(req.params.key).split("|");
+      const plan = await VpsPlan.findOne({ ...API_GROUPS, vpsId });
+      if (!plan) return res.status(404).json({ success: false, message: "Plan nahi mila." });
       const set = {};
-      if (typeof req.body.disabled === "boolean") set.sbDisabled = req.body.disabled;
+      if (typeof req.body.disabled === "boolean") {
+        set.sbDisabled = req.body.disabled;
+        if (req.body.disabled) Object.assign(set, { available: false, stockQty: 0 });
+      }
       if (typeof req.body.name === "string") {
         const name = req.body.name.replace(/[<>"'`]/g, "").trim().slice(0, 100);
         if (!name) return res.json({ success: false, message: "Naam khali nahi ho sakta." });
         set.nameOrIp = name;
         set.label = name;
       }
-      if (req.body.price !== undefined) set.sbFixedPrice = Math.ceil(Number(req.body.price)) || 0;
-      const r = await VpsPlan.findOneAndUpdate({ vpsId: String(req.params.vpsId) }, { $set: set });
-      if (!r) return res.status(404).json({ success: false, message: "Plan nahi mila." });
+      if (req.body.price !== undefined) {
+        const fixed = Math.max(0, Math.ceil(Number(req.body.price)) || 0);
+        set.sbItems = plan.sbItems.map((i) => (i.ram === ram ? { ...i, fixed } : i));
+        if (fixed) {
+          set.ramOptions = plan.toObject().ramOptions.map((r) => (r.ram === ram ? { ...r, price: fixed } : r));
+        }
+      }
+      await VpsPlan.updateOne({ _id: plan._id }, { $set: set });
       await syncStock();
       res.json({ success: true });
     } catch (e) {

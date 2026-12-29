@@ -1144,6 +1144,8 @@ const vpsPlanSchema = new mongoose.Schema(
 sbOs: { type: [String], default: [] },
 sbDisabled: { type: Boolean, default: false },
 sbFixedPrice: { type: Number, default: 0 },
+sbGroup: { type: String, default: "" },
+sbItems: { type: Array, default: [] },
   },
   { timestamps: true }
 );
@@ -2350,7 +2352,7 @@ app.post("/api/auth/forgot-password", authLimiter, async (req, res) => {
 app.get("/api/vps/plans", optionalAuth, async (req, res) => {
   try {
     const category = req.query.category === "linux" ? "linux" : "vps";
-    const plans = await VpsPlan.find({ category }).sort({ sortOrder: 1, createdAt: -1 });
+    const plans = await VpsPlan.find({ category, sbDisabled: { $ne: true } }).sort({ sortOrder: 1, createdAt: -1 });
 
     // Seller login hai to har RAM option ka price sellerPrice se replace karo,
     // baaki sab (available, bestSeller, label) bilkul same rehta hai
