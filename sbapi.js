@@ -96,19 +96,22 @@ module.exports = function initSb(deps) {
           used.add(ram);
           const prev = old?.sbItems?.find((i) => i.planId === p.plan_id);
           const fixed = prev?.fixed || 0;
+          // NAYA: chalu series me naya RAM aaye to chhupa hua aayega
+          const off = prev ? !!prev.hidden : !!old && !old.sbDisabled;
           const price = fixed > 0 ? fixed : Math.ceil(p.price * (1 + MARGIN / 100));
           const sellerPrice = Number.isFinite(SELLER_MARGIN)
             ? Math.ceil(p.price * (1 + SELLER_MARGIN / 100)) : null;
-          const stock = hidden ? 0 : Math.max(0, Number(p.stock) || 0);
+          const stock = hidden || off ? 0 : Math.max(0, Number(p.stock) || 0);
           total += stock;
-          items.push({ ram, planId: p.plan_id, os: p.os || [], fixed });
-          ramOptions.push({ ram, price, sellerPrice, available: stock > 0, stockQty: stock });
+          items.push({ ram, planId: p.plan_id, os: p.os || [], fixed, hidden: off, price });
+          if (!off) ramOptions.push({ ram, price, sellerPrice, available: stock > 0, stockQty: stock });
         }
         const fields = {
           sbGroup: g.key, sbItems: items, sbDisabled: hidden, category: g.category,
           available: total > 0, stockQty: total, ramOptions,
         };
-        if (old) await VpsPlan.updateOne({ _id: old._id }, { $set: fields });
+        // NAYA: beech me admin ne kuch badla ho to purana data uske upar mat likho
+        if (old) await VpsPlan.updateOne({ _id: old._id, updatedAt: old.updatedAt }, { $set: fields });
         else {
           await VpsPlan.create({
             ...fields, vpsId: g.vpsId, nameOrIp: g.name, label: g.name,
@@ -343,7 +346,8 @@ module.exports = function initSb(deps) {
           plans.push({
             vpsId: `${m.vpsId}|${i.ram}`, ram: i.ram, name: m.nameOrIp,
             cost: p.price, stock: p.stock, disabled: !!m.sbDisabled, added: true,
-            price: m.ramOptions.find((r) => r.ram === i.ram)?.price ?? 0,
+            price: i.price ?? m.ramOptions.find((r) => r.ram === i.ram)?.price ?? 0,
+            ramHidden: !!i.hidden, // NAYA
           });
         }
       }
@@ -373,7 +377,7 @@ module.exports = function initSb(deps) {
     }
   });
 
-  // :key = "vpsId|16 GB". Chalu/Band aur naam poore plan par, price sirf us RAM par
+  // :key = "vpsId|16 GB". Series Chalu/Band aur naam poore plan par, price aur RAM hide sirf us RAM par
   app.put("/api/admin/sb/plans/:key", protect, isAdmin, async (req, res) => {
     try {
       const [vpsId, ram] = String(req.params.key).split("|");
@@ -395,6 +399,13 @@ module.exports = function initSb(deps) {
         set.sbItems = plan.sbItems.map((i) => (i.ram === ram ? { ...i, fixed } : i));
         if (fixed) {
           set.ramOptions = plan.toObject().ramOptions.map((r) => (r.ram === ram ? { ...r, price: fixed } : r));
+        }
+      }
+      // NAYA: sirf ek RAM chhupao / dikhao
+      if (typeof req.body.ramHidden === "boolean") {
+        set.sbItems = plan.sbItems.map((i) => (i.ram === ram ? { ...i, hidden: req.body.ramHidden } : i));
+        if (req.body.ramHidden) {
+          set.ramOptions = plan.toObject().ramOptions.filter((r) => r.ram !== ram);
         }
       }
       await VpsPlan.updateOne({ _id: plan._id }, { $set: set });

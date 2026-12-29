@@ -2356,14 +2356,16 @@ app.get("/api/vps/plans", optionalAuth, async (req, res) => {
 
     // Seller login hai to har RAM option ka price sellerPrice se replace karo,
     // baaki sab (available, bestSeller, label) bilkul same rehta hai
-    const result = plans.map((plan) => {
+        const result = plans.map((plan) => {
       const p = plan.toObject();
-      p.ramOptions = p.ramOptions.map((o) => ({
-        ...o,
-        price: getEffectivePrice(o, req.userRole),
-      }));
+      delete p.sbItems;
+      delete p.sbGroup;
+      p.ramOptions = p.ramOptions.map((o) => {
+        const { sellerPrice, ...rest } = o;
+        return { ...rest, price: getEffectivePrice(o, req.userRole) };
+      });
       return p;
-    });
+    }).filter((p) => p.ramOptions.length);
 
     res.json(result);
   } catch (err) {
