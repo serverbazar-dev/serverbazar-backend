@@ -58,9 +58,12 @@ module.exports = function initSb(deps) {
   const API_GROUPS = { sbGroup: { $nin: ["", null] } };
 
   function groupInfo(p) {
+    // location me IP series ho to use naam me rehne do; "India" jaisi jagah hata do
+    const loc = String(p.location || "");
+    const place = !loc || /\d{1,3}\.\d{1,3}/.test(loc) ? "\u0000" : loc;
     const name = String(p.name || "")
       .replace(/\d+(\.\d+)?\s*GB/i, "")
-      .replace(String(p.location || "\u0000"), "")
+      .replace(place, "")
       .replace(/\s+/g, " ").trim();
     const category = p.type === "linux" ? "linux" : "vps";
     // IP series na mile to plan akela rahega
@@ -121,6 +124,11 @@ module.exports = function initSb(deps) {
           });
         }
       }
+      // jin purane groups ke plan ab naye group me chale gaye, unhe chhupao (purane orders ke liye record rehta hai)
+      await VpsPlan.updateMany(
+        { ...API_GROUPS, vpsId: { $nin: [...groups.keys()] }, "sbItems.planId": { $in: list.map((p) => p.plan_id) } },
+        { $set: { sbGroup: "old", sbDisabled: true, available: false, stockQty: 0 } }
+      );
       // jo series list se hat gayi, use band karo
       await VpsPlan.updateMany(
         { ...API_GROUPS, vpsId: { $nin: [...groups.keys()] } },
@@ -339,7 +347,7 @@ module.exports = function initSb(deps) {
     try {
       const list = await api("/plans");
       const me = await api("/me");
-      const mine = await VpsPlan.find(API_GROUPS).sort({ nameOrIp: 1 }).lean();
+      const mine = await VpsPlan.find({ sbGroup: { $nin: ["", null, "old"] } }).sort({ nameOrIp: 1 }).lean();
       const plans = [];
       for (const m of mine) {
         for (const i of m.sbItems || []) {
