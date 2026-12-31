@@ -23,7 +23,7 @@ module.exports = function initSb(deps) {
         method,
         headers: { Authorization: `Bearer ${KEY}`, "Content-Type": "application/json" },
         body: body ? JSON.stringify(body) : undefined,
-        timeout: 30000,
+        timeout: body?.action === "rebuild" ? 120000 : 30000,
       });
       const json = await res.json().catch(() => null);
       if (!res.ok || !json || json.success === false) {
@@ -342,7 +342,13 @@ module.exports = function initSb(deps) {
       await o.save();
       res.json({ success: true });
     } catch (e) {
-      console.error("SB action:", e.message);
+      console.error("SB action:", req.body.action, req.body.os || "", e.message);
+      alert("⚠️ VPS action fail", [
+        `Order: ${req.params.id}`,
+        `Action: ${req.body.action}`,
+        `OS: ${req.body.os || "-"}`,
+        e.message,
+      ]);
       res.json({ success: false, message: e.status === 409 ? "Ye action abhi possible nahi hai." : "Action fail hua." });
     }
   });
